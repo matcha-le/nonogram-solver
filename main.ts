@@ -1,77 +1,16 @@
-// Nonogram solver v2 (scratch): exact DP line solving + propagation,
-// belief propagation over line marginals with confidence fixing, probing,
-// DFS with belief-guided branching, min-conflicts local-search fallback.
-// All budgets counted in work; deterministic throughout.
+// Nonogram solver: exact O(n*k) placement-DP line solving with queue
+// propagation, belief propagation over line marginals, probing-verified
+// decimation, probing DFS, placement DFS, and boundary-repair search
+// (two decimation attempts, conflict-core region growth). All budgets
+// counted in work units; deterministic throughout.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const STAT = false;
-
 // Cell states: 0 unknown, 1 filled, 2 empty.
-
-
-interface Line {
-  cells: number[];
-  clue: number[];
-  S: number;
-  fillNext: Int32Array;
-  emptyNext: Int32Array;
-  accept: Uint8Array;
-  snap: Int8Array; // grid states the cached exact DP was computed for
-  hasSnap: boolean;
-  total: number;
-  ok: boolean;
-  countsOk: boolean;
-  canFill: Uint8Array;
-  canEmpty: Uint8Array;
-  fillCnt: Float64Array;
-  emptyCnt: Float64Array;
-  unknowns: number;
-  fwd: Float64Array;
-  bwd: Float64Array;
-  // O(n*k) placement-DP buffers: R/B reachability, CR/CB counts over
-  // (position, blocks placed) ready states.
-  R: Uint8Array;
-  B: Uint8Array;
-  CR: Float64Array;
-  CB: Float64Array;
-  prefBad: Int32Array;
-  diff: Int32Array;
-  fdiff: Float64Array;
-  lo: Int32Array; // per-block start bounds (range branching)
-  hi: Int32Array;
-  bLo: Int32Array; // feasible block-count range per position
-  bHi: Int32Array;
-}
-
-interface Ctx {
-  W: number;
-  H: number;
-  grid: Int8Array;
-  lines: Line[];
-  rowOf: Int32Array;
-  colOf: Int32Array;
-  rowPos: Int32Array; // cell -> position within its row line
-  colPos: Int32Array;
-  unknowns: number;
-  lastConflict: number;
-  lastConflictLine: number;
-  cellTag: Int32Array;
-  curDepth: number;
-  queue: number[];
-  inq: Uint8Array;
-  trail: number[];
-  rMsg: Float64Array;
-  cMsg: Float64Array;
-  belief: Float64Array; // log-odds filled
-  jitter: Float64Array; // per-restart ordering jitter added to belief
-}
-
-function buildLine(cells: number[], clue: number[]): Line {
+function buildLine(cells, clue) {
   const k = clue.length;
-  const offset: number[] = [];
+  const offset = [];
   let S = 0;
   for (let b = 0; b <= k; b++) {
     offset.push(S);
@@ -133,11 +72,28 @@ function buildLine(cells: number[], clue: number[]): Line {
     }),
   };
 }
-
-function lineDP(ctx: Ctx, L: Line): void {
+function lineDP(ctx, L) {
   const n = L.cells.length;
-  const S = L.S;
   const grid = ctx.grid;
+  if (L.unknowns === 0) {
+    let ok = true;
+    let bi = 0;
+    let run = 0;
+    for (let i = 0; i <= n; i++) {
+      const v = i < n ? grid[L.cells[i]] : 2;
+      if (v === 1) run++;
+      else if (run > 0) {
+        if (bi >= L.clue.length || L.clue[bi] !== run) { ok = false; break; }
+        bi++;
+        run = 0;
+      }
+    }
+    if (ok && bi !== L.clue.length) ok = false;
+    L.ok = ok;
+    L.hasSnap = false;
+    L.countsOk = false;
+    return;
+  }
   let same = L.hasSnap;
   for (let i = 0; i < n; i++) {
     const v = grid[L.cells[i]];
@@ -147,9 +103,6 @@ function lineDP(ctx: Ctx, L: Line): void {
   if (same) return;
   L.hasSnap = true;
   L.countsOk = false;
-  // O(n*k) placement DP over ready states (position i, blocks placed b):
-  // R/CR forward reachability/counts, B/CB backward. A ready state means
-  // the first b blocks fit in [0,i) and cell i-1 is empty (or i is 0).
   const k = L.clue.length;
   const W1 = k + 1;
   const snap = L.snap;
@@ -221,21 +174,14 @@ function lineDP(ctx: Ctx, L: Line): void {
         if (b > 0) {
           const len = L.clue[b - 1];
           const sPos = i - len;
-          if (
-            sPos >= L.lo[b - 1] &&
-            sPos <= L.hi[b - 1] &&
-            R[sPos * W1 + b - 1] &&
-            prefBad[i] - prefBad[sPos] === 0 &&
-            B[base + W1 + b]
-          ) { canE = 1; break; }
+          if (sPos >= L.lo[b - 1] && sPos <= L.hi[b - 1] && R[sPos * W1 + b - 1] && prefBad[i] - prefBad[sPos] === 0 && B[base + W1 + b]) { canE = 1; break; }
         }
       }
     }
     L.canEmpty[i] = canE;
   }
 }
-
-function lineCounts(ctx: Ctx, L: Line): void {
+function lineCounts(ctx, L) {
   lineDP(ctx, L);
   if (L.countsOk) return;
   L.countsOk = true;
@@ -316,28 +262,20 @@ function lineCounts(ctx: Ctx, L: Line): void {
         if (b > 0) {
           const len = L.clue[b - 1];
           const sPos = i - len;
-          if (
-            sPos >= L.lo[b - 1] &&
-            sPos <= L.hi[b - 1] &&
-            R[sPos * W1 + b - 1] &&
-            prefBad[i] - prefBad[sPos] === 0 &&
-            B[base + W1 + b]
-          ) ec += CR[sPos * W1 + b - 1] * CB[base + W1 + b];
+          if (sPos >= L.lo[b - 1] && sPos <= L.hi[b - 1] && R[sPos * W1 + b - 1] && prefBad[i] - prefBad[sPos] === 0 && B[base + W1 + b]) ec += CR[sPos * W1 + b - 1] * CB[base + W1 + b];
         }
       }
     }
     L.emptyCnt[i] = ec;
   }
 }
-
-function enqueue(ctx: Ctx, lineId: number): void {
+function enqueue(ctx, lineId) {
   if (!ctx.inq[lineId]) {
     ctx.inq[lineId] = 1;
     ctx.queue.push(lineId);
   }
 }
-
-function setCell(ctx: Ctx, idx: number, val: number): void {
+function setCell(ctx, idx, val) {
   ctx.grid[idx] = val;
   ctx.cellTag[idx] = ctx.curDepth;
   ctx.trail.push(idx);
@@ -347,10 +285,10 @@ function setCell(ctx: Ctx, idx: number, val: number): void {
   enqueue(ctx, ctx.rowOf[idx]);
   enqueue(ctx, ctx.colOf[idx]);
 }
-
-function undo(ctx: Ctx, mark: number): void {
+function undo(ctx, mark) {
   while (ctx.trail.length > mark) {
-    const idx = ctx.trail.pop() as number;
+    const idx = ctx.trail.pop();
+    if (ctx.trace) ctx.reasonOf.delete(idx);
     ctx.grid[idx] = 0;
     ctx.cellTag[idx] = -1;
     ctx.unknowns++;
@@ -360,17 +298,27 @@ function undo(ctx: Ctx, mark: number): void {
   ctx.queue.length = 0;
   ctx.inq.fill(0);
 }
-
-function propagate(ctx: Ctx): boolean {
+function propagate(ctx, _strong = false, maxLines = Infinity) {
   const q = ctx.queue;
   let head = 0;
+  let processed = 0;
   while (head < q.length) {
+    if (++processed > maxLines) {
+      q.length = 0;
+      ctx.inq.fill(0);
+      return true;
+    }
     const lid = q[head++];
     ctx.inq[lid] = 0;
     const L = ctx.lines[lid];
     lineDP(ctx, L);
     if (!L.ok) {
       ctx.lastConflictLine = lid;
+      if (ctx.trace) {
+        const deps = [];
+        for (let i = 0; i < L.cells.length; i++) if (L.snap[i] !== 0) deps.push(L.cells[i]);
+        ctx.lastConflict = { lid, deps };
+      }
       q.length = 0;
       ctx.inq.fill(0);
       return false;
@@ -379,21 +327,24 @@ function propagate(ctx: Ctx): boolean {
     for (let i = 0; i < n; i++) {
       const idx = L.cells[i];
       if (ctx.grid[idx] !== 0) continue;
-      if (!L.canFill[i]) setCell(ctx, idx, 2);
-      else if (!L.canEmpty[i]) setCell(ctx, idx, 1);
+      if (!L.canFill[i] || !L.canEmpty[i]) {
+        setCell(ctx, idx, !L.canFill[i] ? 2 : 1);
+        if (ctx.trace) {
+          const deps = [];
+          for (let j = 0; j < n; j++) if (L.snap[j] !== 0) deps.push(L.cells[j]);
+          ctx.reasonOf.set(idx, { lid, deps });
+        }
+      }
     }
   }
   q.length = 0;
   return true;
 }
-
-function clampB(x: number): number {
+function clampB(x) {
   return x > 25 ? 25 : x < -25 ? -25 : x;
 }
-
 const wtsBuf = new Float64Array(256);
-
-function lineMarginals(ctx: Ctx, L: Line, msg: Float64Array, out: Float64Array): void {
+function lineMarginals(ctx, L, msg, out) {
   const n = L.cells.length;
   const S = L.S;
   const grid = ctx.grid;
@@ -479,19 +430,16 @@ function lineMarginals(ctx: Ctx, L: Line, msg: Float64Array, out: Float64Array):
     out[i] = tot > 0 ? fc / tot : 0.5;
   }
 }
-
-function lineHasUnknown(ctx: Ctx, L: Line): boolean {
+function lineHasUnknown(ctx, L) {
   for (let i = 0; i < L.cells.length; i++) {
     if (ctx.grid[L.cells[i]] === 0) return true;
   }
   return false;
 }
-
-function bpRounds(ctx: Ctx, rounds: number, alpha: number, reinforce = 0, eps = 3e-5): void {
+function bpRounds(ctx, rounds, alpha, reinforce = 0, eps = 3e-5) {
   const marg = new Float64Array(Math.max(ctx.W, ctx.H));
   for (let r = 0; r < rounds; r++) {
     let maxDelta = 0;
-    // Rows: extrinsic from columns (cMsg) -> new rMsg.
     for (let lid = 0; lid < ctx.H; lid++) {
       const L = ctx.lines[lid];
       if (!lineHasUnknown(ctx, L)) continue;
@@ -535,9 +483,8 @@ function bpRounds(ctx: Ctx, rounds: number, alpha: number, reinforce = 0, eps = 
     ctx.belief[idx] = ctx.rMsg[idx] + ctx.cMsg[idx];
   }
 }
-
-function fixConfident(ctx: Ctx, theta: number): boolean {
-  const batch: number[] = [];
+function fixConfident(ctx, theta) {
+  const batch = [];
   for (let idx = 0; idx < ctx.grid.length; idx++) {
     if (ctx.grid[idx] !== 0) continue;
     if (Math.abs(ctx.belief[idx]) > theta) batch.push(idx);
@@ -563,11 +510,10 @@ function fixConfident(ctx: Ctx, theta: number): boolean {
   }
   return true;
 }
-
-function probeAll(ctx: Ctx, budget: { n: number }): boolean {
+function probeAll(ctx, budget) {
   for (let round = 0; round < 64; round++) {
     if (ctx.unknowns === 0) return true;
-    const cand: number[] = [];
+    const cand = [];
     for (let idx = 0; idx < ctx.grid.length; idx++) {
       if (ctx.grid[idx] === 0) cand.push(idx);
     }
@@ -581,13 +527,13 @@ function probeAll(ctx: Ctx, budget: { n: number }): boolean {
       if (ctx.unknowns === 0) return true;
       if (ctx.grid[idx] !== 0) continue;
       if (budget.n-- <= 0) return true;
-      const results: (Map<number, number> | null)[] = [];
+      const results = [];
       for (const val of [1, 2]) {
         const mark = ctx.trail.length;
         setCell(ctx, idx, val);
         const ok = propagate(ctx);
         if (ok) {
-          const m = new Map<number, number>();
+          const m = new Map();
           for (let t = mark; t < ctx.trail.length; t++) {
             m.set(ctx.trail[t], ctx.grid[ctx.trail[t]]);
           }
@@ -625,39 +571,24 @@ function probeAll(ctx: Ctx, budget: { n: number }): boolean {
   }
   return true;
 }
-
-interface Frame {
-  cell: number;
-  vals: [number, number];
-  vi: number;
-  mark: number;
-}
-
-function makeFrame(ctx: Ctx): Frame {
-  let bestLine: Line | null = null;
+function makeFrame(ctx) {
+  let bestLine = null;
   let bestId = -1;
   for (let lid = 0; lid < ctx.lines.length; lid++) {
     const L = ctx.lines[lid];
     if (L.unknowns === 0) continue;
     lineCounts(ctx, L);
-    if (
-      bestLine === null ||
-      L.total < bestLine.total ||
-      (L.total === bestLine.total &&
-        (L.unknowns < bestLine.unknowns ||
-          (L.unknowns === bestLine.unknowns && lid < bestId)))
-    ) {
+    if (bestLine === null || L.total < bestLine.total || (L.total === bestLine.total && (L.unknowns < bestLine.unknowns || (L.unknowns === bestLine.unknowns && lid < bestId)))) {
       bestLine = L;
       bestId = lid;
     }
   }
-  const L = bestLine as Line;
+  const L = bestLine;
   let bestPos = -1;
   let bestScore = -1;
   for (let i = 0; i < L.cells.length; i++) {
     const idx = L.cells[i];
     if (ctx.grid[idx] !== 0) continue;
-    // Most uncertain cell by belief, tie-broken by DP balance.
     const p = 1 / (1 + Math.exp(-ctx.belief[idx]));
     const score = Math.min(p, 1 - p) * 1e9 + Math.min(L.fillCnt[i], L.emptyCnt[i]);
     if (score > bestScore) {
@@ -666,13 +597,12 @@ function makeFrame(ctx: Ctx): Frame {
     }
   }
   const cell = L.cells[bestPos];
-  const vals: [number, number] = ctx.belief[cell] >= 0 ? [1, 2] : [2, 1];
+  const vals = ctx.belief[cell] >= 0 ? [1, 2] : [2, 1];
   return { cell, vals, vi: 0, mark: ctx.trail.length };
 }
-
-function search(ctx: Ctx, budget: { n: number }, guided: boolean): number {
+function search(ctx, budget, guided) {
   if (ctx.unknowns === 0) return validate(ctx) ? 1 : 0;
-  const stack: Frame[] = [guided ? makeGuidedFrame(ctx) : makeFrame(ctx)];
+  const stack = [guided ? makeGuidedFrame(ctx) : makeFrame(ctx)];
   let pushes = 0;
   let tailCooldown = 0;
   while (stack.length > 0) {
@@ -689,7 +619,6 @@ function search(ctx: Ctx, budget: { n: number }, guided: boolean): number {
     setCell(ctx, f.cell, f.vals[f.vi]);
     f.vi++;
     if (!propagate(ctx)) {
-      // Conflict-directed backjumping.
       const L = ctx.lines[ctx.lastConflictLine];
       let cd = -1;
       if (L) {
@@ -698,19 +627,19 @@ function search(ctx: Ctx, budget: { n: number }, guided: boolean): number {
         }
       }
       while (stack.length - 1 > cd && stack.length > 0) {
-        const pf = stack.pop() as Frame;
+        const pf = stack.pop();
         undo(ctx, pf.mark);
       }
       continue;
     }
-    if (true) {
+    {
       if (ctx.unknowns === 0) {
         if (validate(ctx)) return 1;
       } else {
         pushes++;
         if (guided && ctx.unknowns <= 350 && pushes >= tailCooldown) {
           tailCooldown = pushes + 250;
-          const region = new Set<number>();
+          const region = new Set();
           for (let idx = 0; idx < ctx.grid.length; idx++) {
             if (ctx.grid[idx] === 0) region.add(idx);
           }
@@ -727,7 +656,7 @@ function search(ctx: Ctx, budget: { n: number }, guided: boolean): number {
               }
             }
             while (stack.length - 1 > cd && stack.length > 0) {
-              const pf = stack.pop() as Frame;
+              const pf = stack.pop();
               undo(ctx, pf.mark);
             }
             continue;
@@ -740,8 +669,7 @@ function search(ctx: Ctx, budget: { n: number }, guided: boolean): number {
   }
   return 0;
 }
-
-function makeGuidedFrame(ctx: Ctx): Frame {
+function makeGuidedFrame(ctx) {
   let bestIdx = -1;
   let bestScore = -1;
   for (let idx = 0; idx < ctx.grid.length; idx++) {
@@ -753,11 +681,10 @@ function makeGuidedFrame(ctx: Ctx): Frame {
       bestIdx = idx;
     }
   }
-  const vals: [number, number] = ctx.belief[bestIdx] + ctx.jitter[bestIdx] >= 0 ? [1, 2] : [2, 1];
+  const vals = ctx.belief[bestIdx] + ctx.jitter[bestIdx] >= 0 ? [1, 2] : [2, 1];
   return { cell: bestIdx, vals, vi: 0, mark: ctx.trail.length };
 }
-
-function enumPlacements(ctx: Ctx, L: Line, dpWeight = false, colP: Float64Array | null = null): Uint8Array[] {
+function enumPlacements(ctx, L, dpWeight = false, colP = null) {
   lineDP(ctx, L);
   if (dpWeight) lineCounts(ctx, L);
   const n = L.cells.length;
@@ -766,9 +693,9 @@ function enumPlacements(ctx: Ctx, L: Line, dpWeight = false, colP: Float64Array 
   const snap = L.snap;
   const prefBad = L.prefBad;
   const B = L.B;
-  const out: { mask: Uint8Array; w: number }[] = [];
+  const out = [];
   const mask = new Uint8Array(n);
-  const rec = (i: number, b: number): void => {
+  const rec = (i, b) => {
     if (i === n) {
       if (b === k) {
         let w = 0;
@@ -811,39 +738,22 @@ function enumPlacements(ctx: Ctx, L: Line, dpWeight = false, colP: Float64Array 
   out.sort((a, b2) => b2.w - a.w);
   return out.map((o) => o.mask);
 }
-
-interface PFrame {
-  lineId: number; // >=0 placement frame; -1 cell frame
-  placements: Uint8Array[] | null;
-  cell: number;
-  vals: [number, number];
-  vi: number;
-  mark: number;
-}
-
-function makePlaceFrame(ctx: Ctx): PFrame {
-  let bestLine: Line | null = null;
+function makePlaceFrame(ctx) {
+  let bestLine = null;
   let bestId = -1;
   for (let lid = 0; lid < ctx.lines.length; lid++) {
     const L = ctx.lines[lid];
     if (L.unknowns === 0) continue;
     lineCounts(ctx, L);
-    if (
-      bestLine === null ||
-      L.total < bestLine.total ||
-      (L.total === bestLine.total &&
-        (L.unknowns < bestLine.unknowns ||
-          (L.unknowns === bestLine.unknowns && lid < bestId)))
-    ) {
+    if (bestLine === null || L.total < bestLine.total || (L.total === bestLine.total && (L.unknowns < bestLine.unknowns || (L.unknowns === bestLine.unknowns && lid < bestId)))) {
       bestLine = L;
       bestId = lid;
     }
   }
-  const L = bestLine as Line;
+  const L = bestLine;
   if (L.total <= 96) {
     return { lineId: bestId, placements: enumPlacements(ctx, L), cell: -1, vals: [1, 2], vi: 0, mark: ctx.trail.length };
   }
-  // Too many placements: branch on the most balanced cell of this line.
   let bestPos = -1;
   let bestScore = -1;
   for (let i = 0; i < L.cells.length; i++) {
@@ -857,52 +767,17 @@ function makePlaceFrame(ctx: Ctx): PFrame {
     }
   }
   const cell = L.cells[bestPos];
-  const vals: [number, number] = ctx.belief[cell] >= 0 ? [1, 2] : [2, 1];
+  const vals = ctx.belief[cell] >= 0 ? [1, 2] : [2, 1];
   return { lineId: -1, placements: null, cell, vals, vi: 0, mark: ctx.trail.length };
 }
-
-function resetBounds(ctx: Ctx): void {
-  for (const L of ctx.lines) {
-    const n = L.cells.length;
-    for (let b = 0; b < L.clue.length; b++) {
-      let mLo = b;
-      for (let j = 0; j < b; j++) mLo += L.clue[j];
-      L.lo[b] = mLo;
-      let mHi = n - (L.clue.length - b - 1);
-      for (let j = b; j < L.clue.length; j++) mHi -= L.clue[j];
-      L.hi[b] = mHi;
-    }
-    L.hasSnap = false;
-    L.countsOk = false;
-  }
-}
-
-function snapshotBounds(ctx: Ctx): { lo: Int32Array[]; hi: Int32Array[] } {
-  return {
-    lo: ctx.lines.map((L) => new Int32Array(L.lo)),
-    hi: ctx.lines.map((L) => new Int32Array(L.hi)),
-  };
-}
-
-function restoreBounds(ctx: Ctx, snap: { lo: Int32Array[]; hi: Int32Array[] }): void {
-  for (let lid = 0; lid < ctx.lines.length; lid++) {
-    const L = ctx.lines[lid];
-    L.lo.set(snap.lo[lid]);
-    L.hi.set(snap.hi[lid]);
-    L.hasSnap = false;
-    L.countsOk = false;
-  }
-}
-
-function validate(ctx: Ctx): boolean {
+function validate(ctx) {
   for (const L of ctx.lines) {
     lineDP(ctx, L);
     if (!L.ok) return false;
   }
   return true;
 }
-
-function mulberry32(a: number): () => number {
+function mulberry32(a) {
   return function () {
     a |= 0;
     a = (a + 0x6d2b79f5) | 0;
@@ -911,36 +786,52 @@ function mulberry32(a: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-
-function probeCell(ctx: Ctx, idx: number, maxLines = 48): { f: Map<number, number> | null; e: Map<number, number> | null } {
-  const sides: (Map<number, number> | null)[] = [];
+function probeCell(ctx, idx, maxLines = 100000) {
+  const sides = [];
+  const reasons = [];
+  const cdeps = [];
+  const vmaps = [];
   for (const val of [1, 2]) {
     const mark = ctx.trail.length;
     setCell(ctx, idx, val);
     const ok = propagate(ctx, false, maxLines);
-    if (ok) {
-      const m = new Map<number, number>();
-      for (let t = mark; t < ctx.trail.length; t++) m.set(ctx.trail[t], ctx.grid[ctx.trail[t]]);
-      sides.push(m);
+    const m = new Map();
+    for (let t = mark; t < ctx.trail.length; t++) m.set(ctx.trail[t], ctx.grid[ctx.trail[t]]);
+    vmaps.push(m);
+    if (ctx.trace) {
+      const rm = new Map();
+      for (let t = mark; t < ctx.trail.length; t++) {
+        const r = ctx.reasonOf.get(ctx.trail[t]);
+        if (r) rm.set(ctx.trail[t], r);
+      }
+      reasons.push(rm);
+      cdeps.push(ok ? null : ctx.lastConflict);
     } else {
-      sides.push(null);
+      reasons.push(null);
+      cdeps.push(null);
     }
+    sides.push(ok ? m : null);
     undo(ctx, mark);
   }
-  return { f: sides[0], e: sides[1] };
+  return { f: sides[0], e: sides[1], fR: reasons[0], eR: reasons[1], fD: cdeps[0], eD: cdeps[1], fM: vmaps[0], eM: vmaps[1] };
 }
-
-function probeFixpoint(ctx: Ctx, budget: { n: number }): { ok: boolean; branchCell: number; branchVals: [number, number]; conflictCell: number } {
+function probeFixpoint(ctx, budget) {
   let branchCell = -1;
   let branchScore = -1;
-  let branchVals: [number, number] = [1, 2];
+  let branchVals = [1, 2];
   for (let round = 0; round < 32; round++) {
     if (ctx.unknowns === 0) return { ok: true, branchCell, branchVals, conflictCell: -1 };
-    const cand: number[] = [];
+    const cand = [];
     for (let idx = 0; idx < ctx.grid.length; idx++) {
       if (ctx.grid[idx] !== 0) continue;
       const mu = Math.min(ctx.lines[ctx.rowOf[idx]].unknowns, ctx.lines[ctx.colOf[idx]].unknowns);
       if (mu <= 24 || ctx.unknowns <= 300) cand.push(idx);
+    }
+    if (cand.length === 0) {
+      const all = [];
+      for (let idx = 0; idx < ctx.grid.length; idx++) if (ctx.grid[idx] === 0) all.push(idx);
+      all.sort((a, b) => Math.abs(ctx.belief[b]) - Math.abs(ctx.belief[a]) || a - b);
+      for (let i = 0; i < Math.min(120, all.length); i++) cand.push(all[i]);
     }
     cand.sort((a, b) => {
       const sa = ctx.lines[ctx.rowOf[a]].unknowns + ctx.lines[ctx.colOf[a]].unknowns;
@@ -952,15 +843,26 @@ function probeFixpoint(ctx: Ctx, budget: { n: number }): { ok: boolean; branchCe
       if (ctx.unknowns === 0) return { ok: true, branchCell, branchVals, conflictCell: -1 };
       if (ctx.grid[idx] !== 0) continue;
       if (budget.n-- <= 0) return { ok: true, branchCell, branchVals, conflictCell: -1 };
-      const { f, e } = probeCell(ctx, idx);
-      if (f === null && e === null) return { ok: false, branchCell, branchVals, conflictCell: idx };
+      const { f, e, fR, eR, fD, eD, fM, eM } = probeCell(ctx, idx);
+      if (f === null && e === null) {
+        if (ctx.trace) ctx.lastConflictInfo = { cell: idx, fD, eD, fR, eR, fM, eM };
+        return { ok: false, branchCell, branchVals, conflictCell: idx };
+      }
       if (f === null) {
         setCell(ctx, idx, 2);
-        if (!propagate(ctx)) return { ok: false, branchCell, branchVals, conflictCell: idx };
+        if (ctx.trace) ctx.reasonOf.set(idx, { lid: -3, deps: [], c: idx, fD, fR, fM });
+        if (!propagate(ctx)) {
+          if (ctx.trace) ctx.lastConflictInfo = { cell: idx, fD: ctx.lastConflict, eD: null, fR: null, eR: null, fM: null, eM: null };
+          return { ok: false, branchCell, branchVals, conflictCell: idx };
+        }
         changed = true;
       } else if (e === null) {
         setCell(ctx, idx, 1);
-        if (!propagate(ctx)) return { ok: false, branchCell, branchVals, conflictCell: idx };
+        if (ctx.trace) ctx.reasonOf.set(idx, { lid: -3, deps: [], c: idx, eD, eR, eM });
+        if (!propagate(ctx)) {
+          if (ctx.trace) ctx.lastConflictInfo = { cell: idx, fD: ctx.lastConflict, eD: null, fR: null, eR: null, fM: null, eM: null };
+          return { ok: false, branchCell, branchVals, conflictCell: idx };
+        }
         changed = true;
       } else {
         const impact = Math.min(f.size, e.size) * 1000 + f.size + e.size;
@@ -973,11 +875,15 @@ function probeFixpoint(ctx: Ctx, budget: { n: number }): { ok: boolean; branchCe
         for (const [c, v] of f) {
           if (e.get(c) === v && ctx.grid[c] === 0) {
             setCell(ctx, c, v);
+            if (ctx.trace) ctx.reasonOf.set(c, { lid: -2, deps: [], c: idx, fR, eR, fM, eM });
             applied = true;
           }
         }
         if (applied) {
-          if (!propagate(ctx)) return { ok: false, branchCell, branchVals, conflictCell: idx };
+          if (!propagate(ctx)) {
+            if (ctx.trace) ctx.lastConflictInfo = { cell: idx, fD: ctx.lastConflict, eD: null, fR: null, eR: null, fM: null, eM: null };
+            return { ok: false, branchCell, branchVals, conflictCell: idx };
+          }
           changed = true;
         }
       }
@@ -986,26 +892,35 @@ function probeFixpoint(ctx: Ctx, budget: { n: number }): { ok: boolean; branchCe
   }
   return { ok: true, branchCell, branchVals, conflictCell: -1 };
 }
-
-function searchProbe(ctx: Ctx, nodeBudget: { n: number }, probePerNode: number, region: Set<number> | null = null): number {
-  interface PF { cell: number; vals: [number, number]; vi: number; mark: number }
+function searchProbe(ctx, nodeBudget, probePerNode, region = null, jitterSeed = 0) {
+  let noise = null;
+  if (jitterSeed !== 0) {
+    noise = new Float64Array(ctx.grid.length);
+    let s = jitterSeed >>> 0;
+    for (let i = 0; i < noise.length; i++) {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let z = s;
+      z = Math.imul(z ^ (z >>> 15), z | 1);
+      z ^= z + Math.imul(z ^ (z >>> 7), z | 61);
+      noise[i] = (((z ^ (z >>> 14)) >>> 0) / 4294967296 - 0.5) * 0.3;
+    }
+  }
   const root = probeFixpoint(ctx, { n: probePerNode * 4 });
   if (!root.ok) {
     ctx.lastConflict = root.conflictCell;
     return 0;
   }
   if (ctx.unknowns === 0) return validate(ctx) ? 1 : 0;
-  const makePF = (pf: { branchCell: number; branchVals: [number, number] }): PF => {
+  const makePF = (pf) => {
     let cell = pf.branchCell;
     let vals = pf.branchVals;
     if (region !== null) {
-      // Branch only inside the repair region.
       let bestScore = -1;
       cell = -1;
       for (const idx of region) {
         if (ctx.grid[idx] !== 0) continue;
         const mu = Math.min(ctx.lines[ctx.rowOf[idx]].unknowns, ctx.lines[ctx.colOf[idx]].unknowns);
-        const sc = Math.abs(ctx.belief[idx]) / (1 + mu / 6);
+        const sc = Math.abs(ctx.belief[idx]) / (1 + mu / 6) + (noise ? noise[idx] : 0);
         if (sc > bestScore) {
           bestScore = sc;
           cell = idx;
@@ -1025,7 +940,7 @@ function searchProbe(ctx: Ctx, nodeBudget: { n: number }, probePerNode: number, 
     }
     return { cell, vals, vi: 0, mark: ctx.trail.length };
   };
-  const stack: PF[] = [makePF(root)];
+  const stack = [makePF(root)];
   while (stack.length > 0) {
     if (nodeBudget.n-- <= 0) return -1;
     const f = stack[stack.length - 1];
@@ -1040,7 +955,6 @@ function searchProbe(ctx: Ctx, nodeBudget: { n: number }, probePerNode: number, 
     setCell(ctx, f.cell, f.vals[f.vi]);
     f.vi++;
     if (!propagate(ctx)) {
-      // Conflict-directed backjumping.
       const L = ctx.lines[ctx.lastConflictLine];
       let cd = -1;
       if (L) {
@@ -1049,7 +963,7 @@ function searchProbe(ctx: Ctx, nodeBudget: { n: number }, probePerNode: number, 
         }
       }
       while (stack.length - 1 > cd && stack.length > 0) {
-        const pf = stack.pop() as Frame;
+        const pf = stack.pop();
         undo(ctx, pf.mark);
       }
       continue;
@@ -1059,7 +973,6 @@ function searchProbe(ctx: Ctx, nodeBudget: { n: number }, probePerNode: number, 
         if (validate(ctx)) return 1;
         continue;
       }
-      // Probe at shallow depth and periodically; plain branching between.
       if (stack.length <= 4 || stack.length % 6 === 0) {
         const pf = probeFixpoint(ctx, { n: probePerNode });
         if (!pf.ok) {
@@ -1078,33 +991,30 @@ function searchProbe(ctx: Ctx, nodeBudget: { n: number }, probePerNode: number, 
   }
   return 0;
 }
-
-function decimate3(ctx: Ctx, maxRounds: number, alpha: number): { status: string; checkpoints: number[]; cpGrids: { u: number; grid: Int8Array }[] } {
-  const checkpoints: number[] = [ctx.trail.length];
-  const cpGrids: { u: number; grid: Int8Array }[] = [];
-  const cpTargets = [3100, 2300, 1500];
-  let cpNext = 0;
+function decimate3(ctx, maxRounds, alpha) {
+  const checkpoints = [ctx.trail.length];
   for (let round = 0; round < maxRounds; round++) {
-    if (ctx.unknowns === 0) return { status: validate(ctx) ? 'solved' : 'inconsistent', checkpoints, cpGrids };
-    if (ctx.unknowns <= 400) return { status: 'stuck', checkpoints, cpGrids };
+    const roundStartU = ctx.unknowns;
+    if (ctx.unknowns === 0) return { status: validate(ctx) ? 'solved' : 'inconsistent', checkpoints, rounds: round };
+    if (ctx.unknowns <= 400) return { status: 'stuck', checkpoints, rounds: round };
     bpRounds(ctx, 8, alpha, 0, 1e-3);
-    const cand: number[] = [];
+    const cand = [];
     for (let idx = 0; idx < ctx.grid.length; idx++) {
       if (ctx.grid[idx] === 0) cand.push(idx);
     }
     cand.sort((a, b) => Math.abs(ctx.belief[b]) - Math.abs(ctx.belief[a]) || a - b);
     const probeTop = cand.slice(0, 28);
-    const beliefFixes: number[] = [];
+    const beliefFixes = [];
     for (const idx of probeTop) {
       if (ctx.grid[idx] !== 0) continue;
       const { f, e } = probeCell(ctx, idx);
-      if (f === null && e === null) return { status: 'inconsistent', checkpoints, cpGrids };
+      if (f === null && e === null) return { status: 'inconsistent', checkpoints, rounds: round };
       if (f === null) {
         setCell(ctx, idx, 2);
-        if (!propagate(ctx)) return { status: 'inconsistent', checkpoints, cpGrids };
+        if (!propagate(ctx)) return { status: 'inconsistent', checkpoints, rounds: round };
       } else if (e === null) {
         setCell(ctx, idx, 1);
-        if (!propagate(ctx)) return { status: 'inconsistent', checkpoints, cpGrids };
+        if (!propagate(ctx)) return { status: 'inconsistent', checkpoints, rounds: round };
       } else {
         beliefFixes.push(idx);
       }
@@ -1121,35 +1031,34 @@ function decimate3(ctx: Ctx, maxRounds: number, alpha: number): { status: string
         setCell(ctx, idx, v === 1 ? 2 : 1);
         if (!propagate(ctx)) {
           undo(ctx, mark);
-          return { status: 'inconsistent', checkpoints, cpGrids };
+          return { status: 'inconsistent', checkpoints, rounds: round };
         }
       }
       fixed++;
     }
+    if (ctx.unknowns >= roundStartU) return { status: 'stuck', checkpoints, rounds: round };
     checkpoints.push(ctx.trail.length);
-    while (cpNext < cpTargets.length && ctx.unknowns <= cpTargets[cpNext]) {
-      cpGrids.push({ u: ctx.unknowns, grid: new Int8Array(ctx.grid) });
-      cpNext++;
-    }
   }
-  return { status: 'stuck', checkpoints, cpGrids };
+  return { status: 'stuck', checkpoints, rounds: maxRounds };
 }
-
-function decimateSolve(ctx: Ctx, nodeBudgetTotal: { n: number }, workCap = 100000000): number {
+function decimateSolve(ctx, nodeBudgetTotal, workBudget) {
   const cleanMark = ctx.trail.length;
-  const attempts: { seed: number; jitter: number; alpha: number; batch: number }[] = [
-    { seed: 0, jitter: 0, alpha: 0.7, batch: 25 },
-    { seed: 111, jitter: 0.6, alpha: 0.7, batch: 25 },
-    { seed: 222, jitter: 0.6, alpha: 0.5, batch: 15 },
-    { seed: 333, jitter: 1.2, alpha: 0.6, batch: 15 },
-    { seed: 444, jitter: 0.3, alpha: 0.85, batch: 10 },
+  const attempts = [
+    { seed: 0, jitter: 0, alpha: 0.7 },
+    { seed: 111, jitter: 0.6, alpha: 0.7 },
+    { seed: 222, jitter: 0.6, alpha: 0.5 },
+    { seed: 333, jitter: 1.2, alpha: 0.6 },
+    { seed: 444, jitter: 0.3, alpha: 0.85 },
   ];
   let attCount = 0;
+  let roundsTotal = 0;
+  let minU = ctx.unknowns;
   const nodeInit = nodeBudgetTotal.n;
-  const spent = (): number => attCount * 12000 + (nodeInit - nodeBudgetTotal.n) * 5;
+  const workInit = workBudget.n;
+  const spent = () => attCount * 6000 + roundsTotal * 140 + (nodeInit - nodeBudgetTotal.n) * 8;
   for (const att of attempts) {
     if (attCount >= 2) break;
-    if (spent() > workCap) break;
+    if (spent() > workInit) break;
     attCount++;
     undo(ctx, cleanMark);
     const rng = mulberry32(att.seed * 7919 + ctx.W * 131 + ctx.H);
@@ -1157,29 +1066,35 @@ function decimateSolve(ctx: Ctx, nodeBudgetTotal: { n: number }, workCap = 10000
       ctx.rMsg[idx] = (rng() * 2 - 1) * att.jitter;
       ctx.cMsg[idx] = (rng() * 2 - 1) * att.jitter;
     }
-    const { status, checkpoints } = decimate3(ctx, 600, att.alpha);
-    if (STAT) console.error(`[stat] dec2 att seed=${att.seed} status=${status} unknowns=${ctx.unknowns}`);
-    if (status === 'solved') return 1;
-    const backs: [number, number, number][] = [[0, 300, 80], [3, 300, 80], [6, 300, 80], [10, 2500, 90], [16, 2500, 90]];
+    const roundsCap = Math.max(10, Math.min(220, Math.floor((workInit - spent()) / 140)));
+    const { status, checkpoints, rounds } = decimate3(ctx, roundsCap, att.alpha);
+    roundsTotal += rounds;
+    if (ctx.unknowns < minU) minU = ctx.unknowns;
+    if (status === 'solved') { workBudget.n -= spent(); workBudget.minU = minU; return 1; }
+    const backs = [[0, 300, 80], [3, 300, 80], [6, 300, 80], [10, 2500, 90], [16, 2500, 90]];
     for (const [back, cap, ppn] of backs) {
       const ci = Math.max(0, checkpoints.length - 1 - back);
       undo(ctx, checkpoints[ci]);
-      const backBudget = { n: Math.min(nodeBudgetTotal.n, cap) };
+      const nodeCap = Math.max(0, Math.min(cap, Math.floor((workInit - spent()) / 8)));
+      if (nodeCap <= 0) break;
+      const backBudget = { n: Math.min(nodeBudgetTotal.n, nodeCap) };
+      if (ctx.unknowns < minU) minU = ctx.unknowns;
       const res = searchProbe(ctx, backBudget, ppn);
-      nodeBudgetTotal.n -= Math.min(nodeBudgetTotal.n, cap) - backBudget.n;
-      if (STAT) console.error(`[stat] dec2 att=${att.seed} back=${back} res=${res} budgetLeft=${nodeBudgetTotal.n} unknowns=${ctx.unknowns}`);
-      if (res === 1) return 1;
+      nodeBudgetTotal.n -= Math.min(nodeBudgetTotal.n, nodeCap) - backBudget.n;
+      if (res === 1) { workBudget.n -= spent(); workBudget.minU = minU; return 1; }
       if (nodeBudgetTotal.n <= 0) break;
-      if (spent() > workCap) break;
+      if (spent() > workInit) break;
       if (ci === 0) break;
     }
     if (nodeBudgetTotal.n <= 0) break;
   }
+  workBudget.n -= spent();
+  workBudget.minU = minU;
   undo(ctx, cleanMark);
   return 0;
 }
-
-function rebuildFromGrid(ctx: Ctx, snap: Int8Array): boolean {
+function rebuildFromGrid(ctx, snap) {
+  if (ctx.trace) ctx.reasonOf.clear();
   ctx.grid.set(snap);
   ctx.cellTag.fill(-1);
   ctx.trail.length = 0;
@@ -1199,17 +1114,13 @@ function rebuildFromGrid(ctx: Ctx, snap: Int8Array): boolean {
   for (let lid = 0; lid < ctx.lines.length; lid++) enqueue(ctx, lid);
   return propagate(ctx);
 }
-
-function probeRegion(ctx: Ctx, region: Set<number>, budget: { n: number }): { ok: boolean; conflictCell: number; branchCell: number; branchVals: [number, number] } {
-  let branchCell = -1;
-  let branchScore = -1;
-  let branchVals: [number, number] = [1, 2];
+function probeRegion(ctx, region, budget) {
   for (let round = 0; round < 24; round++) {
-    const cand: number[] = [];
+    const cand = [];
     for (const idx of region) {
       if (ctx.grid[idx] === 0) cand.push(idx);
     }
-    if (cand.length === 0) return { ok: true, conflictCell: -1, branchCell, branchVals };
+    if (cand.length === 0) return { ok: true, conflictCell: -1 };
     cand.sort((a, b) => {
       const sa = ctx.lines[ctx.rowOf[a]].unknowns + ctx.lines[ctx.colOf[a]].unknowns;
       const sb = ctx.lines[ctx.rowOf[b]].unknowns + ctx.lines[ctx.colOf[b]].unknowns;
@@ -1218,16 +1129,16 @@ function probeRegion(ctx: Ctx, region: Set<number>, budget: { n: number }): { ok
     let changed = false;
     for (const idx of cand) {
       if (ctx.grid[idx] !== 0) continue;
-      if (budget.n-- <= 0) return { ok: true, conflictCell: -1, branchCell, branchVals };
+      if (budget.n-- <= 0) return { ok: true, conflictCell: -1 };
       const { f, e } = probeCell(ctx, idx, 120);
-      if (f === null && e === null) return { ok: false, conflictCell: idx, branchCell, branchVals };
+      if (f === null && e === null) return { ok: false, conflictCell: idx };
       if (f === null) {
         setCell(ctx, idx, 2);
-        if (!propagate(ctx, true)) return { ok: false, conflictCell: idx, branchCell, branchVals };
+        if (!propagate(ctx, true)) return { ok: false, conflictCell: idx };
         changed = true;
       } else if (e === null) {
         setCell(ctx, idx, 1);
-        if (!propagate(ctx, true)) return { ok: false, conflictCell: idx, branchCell, branchVals };
+        if (!propagate(ctx, true)) return { ok: false, conflictCell: idx };
         changed = true;
       } else {
         let applied = false;
@@ -1238,38 +1149,23 @@ function probeRegion(ctx: Ctx, region: Set<number>, budget: { n: number }): { ok
           }
         }
         if (applied) {
-          if (!propagate(ctx, true)) return { ok: false, conflictCell: idx, branchCell, branchVals };
+          if (!propagate(ctx, true)) return { ok: false, conflictCell: idx };
           changed = true;
         }
       }
     }
     if (!changed) break;
   }
-  return { ok: true, conflictCell: -1, branchCell, branchVals };
+  return { ok: true, conflictCell: -1 };
 }
-
-function searchRows(ctx: Ctx, budget: { n: number }, region: Set<number>): number {
+function searchRows(ctx, budget, region) {
   const entryMark = ctx.trail.length;
-  resetBounds(ctx);
   for (let lid = 0; lid < ctx.lines.length; lid++) enqueue(ctx, lid);
-  if (!propagate(ctx, true)) {
-    resetBounds(ctx);
-    return 0;
-  }
-  interface RF {
-    lid: number;
-    placements: Uint8Array[] | null;
-    cell: number;
-    vals: [number, number];
-    vi: number;
-    mark: number;
-    snapLo: Int32Array[];
-    snapHi: Int32Array[];
-  }
-  const regionRows = new Set<number>();
+  if (!propagate(ctx)) return 0;
+  const regionRows = new Set();
   for (const idx of region) regionRows.add(ctx.rowOf[idx]);
   const colP = new Float64Array(ctx.grid.length);
-  const refreshColP = (): void => {
+  const refreshColP = () => {
     for (let lid = ctx.H; lid < ctx.lines.length; lid++) {
       const L = ctx.lines[lid];
       lineCounts(ctx, L);
@@ -1278,34 +1174,27 @@ function searchRows(ctx: Ctx, budget: { n: number }, region: Set<number>): numbe
       }
     }
   };
-  const makeRF = (): RF => {
-    const snap = snapshotBounds(ctx);
+  const makeRF = () => {
     refreshColP();
-    // Next region row with fewest completions.
-    let bestLine: Line | null = null;
+    let bestLine = null;
     let bestId = -1;
     for (const lid of regionRows) {
       const L = ctx.lines[lid];
       if (L.unknowns === 0) continue;
       lineCounts(ctx, L);
-      if (
-        bestLine === null ||
-        L.total < bestLine.total ||
-        (L.total === bestLine.total && L.unknowns < bestLine.unknowns)
-      ) {
+      if (bestLine === null || L.total < bestLine.total || (L.total === bestLine.total && L.unknowns < bestLine.unknowns)) {
         bestLine = L;
         bestId = lid;
       }
     }
     if (bestLine === null) {
       const pf = makePlaceFrame(ctx);
-      return { lid: pf.lineId, placements: pf.placements, cell: pf.cell, vals: pf.vals, vi: 0, mark: ctx.trail.length, snapLo: snap.lo, snapHi: snap.hi };
+      return { lid: pf.lineId, placements: pf.placements, cell: pf.cell, vals: pf.vals, vi: 0, mark: ctx.trail.length };
     }
     const L = bestLine;
     if (L.total <= 256) {
-      return { lid: bestId, placements: enumPlacements(ctx, L, true, colP), cell: -1, vals: [1, 2], vi: 0, mark: ctx.trail.length, snapLo: snap.lo, snapHi: snap.hi };
+      return { lid: bestId, placements: enumPlacements(ctx, L, true, colP), cell: -1, vals: [1, 2], vi: 0, mark: ctx.trail.length };
     }
-    // Too many placements: branch on the row's most balanced cell.
     let bestPos = -1;
     let bestScore = -1;
     for (let i = 0; i < L.cells.length; i++) {
@@ -1318,17 +1207,12 @@ function searchRows(ctx: Ctx, budget: { n: number }, region: Set<number>): numbe
       }
     }
     const cell = L.cells[bestPos];
-    const vals: [number, number] = L.fillCnt[bestPos] >= L.emptyCnt[bestPos] ? [1, 2] : [2, 1];
-    return { lid: -1, placements: null, cell, vals, vi: 0, mark: ctx.trail.length, snapLo: snap.lo, snapHi: snap.hi };
+    const vals = L.fillCnt[bestPos] >= L.emptyCnt[bestPos] ? [1, 2] : [2, 1];
+    return { lid: -1, placements: null, cell, vals, vi: 0, mark: ctx.trail.length };
   };
-  if (ctx.unknowns === 0) {
-    const ok = validate(ctx);
-    resetBounds(ctx);
-    return ok ? 1 : 0;
-  }
-  const stack: RF[] = [makeRF()];
-  let nodeCount = 0;
-  const conflictDepth = (): number => {
+  if (ctx.unknowns === 0) return validate(ctx) ? 1 : 0;
+  const stack = [makeRF()];
+  const conflictDepth = () => {
     const L = ctx.lines[ctx.lastConflictLine];
     if (!L) return stack.length - 1;
     let cd = -1;
@@ -1337,41 +1221,31 @@ function searchRows(ctx: Ctx, budget: { n: number }, region: Set<number>): numbe
     }
     return cd;
   };
-  const backjump = (): void => {
+  const backjump = () => {
     const cd = conflictDepth();
     while (stack.length - 1 > cd && stack.length > 0) {
-      const f = stack.pop() as RF;
+      const f = stack.pop();
       undo(ctx, f.mark);
-      restoreBounds(ctx, { lo: f.snapLo, hi: f.snapHi });
     }
   };
   while (stack.length > 0) {
     if (budget.n-- <= 0) {
       undo(ctx, entryMark);
-      resetBounds(ctx);
       return -1;
     }
-    nodeCount++;
-    if (STAT && nodeCount % 2000 === 0) {
-      console.error(`[stat] rows nodes=${nodeCount} depth=${stack.length} unknowns=${ctx.unknowns}`);
-    }
     const f = stack[stack.length - 1];
-    const limit = f.lid >= 0 ? (f.placements as Uint8Array[]).length : 2;
+    const limit = f.lid >= 0 ? f.placements.length : 2;
     if (f.vi >= limit) {
       undo(ctx, f.mark);
-      restoreBounds(ctx, { lo: f.snapLo, hi: f.snapHi });
       stack.pop();
       continue;
     }
-    if (f.vi > 0) {
-      undo(ctx, f.mark);
-      restoreBounds(ctx, { lo: f.snapLo, hi: f.snapHi });
-    }
+    if (f.vi > 0) undo(ctx, f.mark);
     f.mark = ctx.trail.length;
     ctx.curDepth = stack.length - 1;
     if (f.lid >= 0) {
       const L = ctx.lines[f.lid];
-      const mask = (f.placements as Uint8Array[])[f.vi];
+      const mask = f.placements[f.vi];
       for (let i = 0; i < L.cells.length; i++) {
         const idx = L.cells[i];
         if (ctx.grid[idx] === 0) setCell(ctx, idx, mask[i] ? 1 : 2);
@@ -1380,15 +1254,12 @@ function searchRows(ctx: Ctx, budget: { n: number }, region: Set<number>): numbe
       setCell(ctx, f.cell, f.vals[f.vi]);
     }
     f.vi++;
-    if (!propagate(ctx, true)) {
+    if (!propagate(ctx)) {
       backjump();
       continue;
     }
     if (ctx.unknowns === 0) {
-      if (validate(ctx)) {
-        resetBounds(ctx);
-        return 1;
-      }
+      if (validate(ctx)) return 1;
       backjump();
       continue;
     }
@@ -1400,39 +1271,358 @@ function searchRows(ctx: Ctx, budget: { n: number }, region: Set<number>): numbe
         continue;
       }
       if (ctx.unknowns === 0) {
-        if (validate(ctx)) {
-          resetBounds(ctx);
-          return 1;
-        }
+        if (validate(ctx)) return 1;
         backjump();
         continue;
       }
-      if (!propagate(ctx, true)) {
+      if (!propagate(ctx)) {
         backjump();
         continue;
       }
     }
     stack.push(makeRF());
   }
-  resetBounds(ctx);
   return 0;
 }
-
-function parseClue(line: string): number[] {
+function runDecimation(ctx, cleanMark, seed, jitter, alpha) {
+  undo(ctx, cleanMark);
+  const rng = mulberry32(seed * 7919 + ctx.W * 131 + ctx.H);
+  for (let idx = 0; idx < ctx.grid.length; idx++) {
+    ctx.rMsg[idx] = (rng() * 2 - 1) * jitter;
+    ctx.cMsg[idx] = (rng() * 2 - 1) * jitter;
+  }
+  const { status, rounds } = decimate3(ctx, 220, alpha);
+  return { status, grid: new Int8Array(ctx.grid), unknowns: ctx.unknowns, rounds };
+}
+const LFV_PREF = new Int32Array(128);
+const LFV_R = new Uint8Array(128 * 64);
+const LFV_B = new Uint8Array(128 * 64);
+function lineForcedVal(L, snap, pos) {
+  const n = L.cells.length;
+  const k = L.clue.length;
+  const W1 = k + 1;
+  const prefBad = LFV_PREF;
+  for (let i = 0; i < n; i++) prefBad[i + 1] = prefBad[i] + (snap[i] === 2 ? 1 : 0);
+  const R = LFV_R;
+  const B = LFV_B;
+  R.fill(0, 0, (n + 1) * W1);
+  B.fill(0, 0, (n + 1) * W1);
+  R[0] = 1;
+  for (let i = 0; i <= n; i++) {
+    for (let b = L.bLo[i]; b <= L.bHi[i]; b++) {
+      if (!R[i * W1 + b]) continue;
+      if (i < n && snap[i] !== 1) R[(i + 1) * W1 + b] = 1;
+      if (b < k && i >= L.lo[b] && i <= L.hi[b]) {
+        const e = i + L.clue[b];
+        if (e <= n && prefBad[e] - prefBad[i] === 0) {
+          if (e === n) R[n * W1 + b + 1] = 1;
+          else if (snap[e] !== 1) R[(e + 1) * W1 + b + 1] = 1;
+        }
+      }
+    }
+  }
+  B[n * W1 + k] = 1;
+  for (let i = n; i >= 0; i--) {
+    for (let b = L.bHi[i]; b >= L.bLo[i]; b--) {
+      if (i === n && b === k) continue;
+      let ok = 0;
+      if (i < n && snap[i] !== 1 && B[(i + 1) * W1 + b]) ok = 1;
+      if (!ok && b < k && i >= L.lo[b] && i <= L.hi[b]) {
+        const e = i + L.clue[b];
+        if (e <= n && prefBad[e] - prefBad[i] === 0) {
+          if (e === n) { if (B[n * W1 + b + 1]) ok = 1; }
+          else if (snap[e] !== 1 && B[(e + 1) * W1 + b + 1]) ok = 1;
+        }
+      }
+      B[i * W1 + b] = ok;
+    }
+  }
+  if (!B[0]) return -1;
+  let canF = 0;
+  for (let b = 0; b < k && !canF; b++) {
+    const len = L.clue[b];
+    for (let s = Math.max(L.lo[b], pos - len + 1); s <= Math.min(L.hi[b], pos); s++) {
+      if (!R[s * W1 + b]) continue;
+      const e = s + len;
+      if (prefBad[e] - prefBad[s] !== 0) continue;
+      const tail = e === n ? B[n * W1 + b + 1] : snap[e] !== 1 && B[(e + 1) * W1 + b + 1];
+      if (tail) { canF = 1; break; }
+    }
+  }
+  let canE = 0;
+  if (snap[pos] !== 1) {
+    const base = pos * W1;
+    for (let b = L.bLo[pos]; b <= Math.min(k, L.bHi[pos] + 1); b++) {
+      if (R[base + b] && B[base + W1 + b]) { canE = 1; break; }
+      if (b > 0) {
+        const len = L.clue[b - 1];
+        const s = pos - len;
+        if (s >= L.lo[b - 1] && s <= L.hi[b - 1] && R[s * W1 + b - 1] && prefBad[pos] - prefBad[s] === 0 && B[base + W1 + b]) { canE = 1; break; }
+      }
+    }
+  }
+  if (!canF) return 2;
+  if (!canE) return 1;
+  return 0;
+}
+// Boundary-repair search: two decimation attempts define a confident
+// boundary (agreed fixes); placement DFS and probing DFS solve the
+// residual region. Proven-infeasible boundaries grow the region by
+// refined conflict cores and probe-sweep suspects.
+function repairSolve(ctx, cleanMark, nodeBudget) {
+  const A = runDecimation(ctx, cleanMark, 0, 0, 0.7);
+  nodeBudget.n -= 6000 + A.rounds * 140;
+  if (A.status === 'solved') return 1;
+  const B = runDecimation(ctx, cleanMark, 333, 1.2, 0.5);
+  nodeBudget.n -= 6000 + B.rounds * 140;
+  if (B.status === 'solved') return 1;
+  const GA = A.grid;
+  const GB = B.grid;
+  const region = new Set();
+  for (let idx = 0; idx < GA.length; idx++) {
+    if (GA[idx] === 0 || GA[idx] !== GB[idx]) region.add(idx);
+  }
+  const W = ctx.W;
+  const H = ctx.H;
+  let bg = new Int8Array(GA.length);
+  ctx.trace = true;
+  const rebuild = () => {
+    bg = new Int8Array(GA);
+    for (const idx of region) bg[idx] = 0;
+    return rebuildFromGrid(ctx, bg);
+  };
+  const dilate = (radius) => {
+    const src = [...region];
+    for (const idx of src) {
+      const r = Math.floor(idx / W);
+      const c = idx % W;
+      for (let dr = -radius; dr <= radius; dr++) {
+        const rr = r + dr;
+        if (rr < 0 || rr >= H) continue;
+        for (let dc = -radius; dc <= radius; dc++) {
+          const cc = c + dc;
+          if (cc < 0 || cc >= W) continue;
+          region.add(rr * W + cc);
+        }
+      }
+    }
+  };
+  const growByCore = (core) => {
+    let added = 0;
+    for (const idx of core) {
+      if (!region.has(idx)) {
+        region.add(idx);
+        added++;
+      }
+    }
+    return added;
+  };
+  const posInLine = (lid, idx) => (lid < ctx.H ? ctx.rowPos[idx] : ctx.colPos[idx]);
+  const snapScratch = new Int8Array(128);
+  const snapFromDeps = (L, lid, deps, valOf) => {
+    snapScratch.fill(0, 0, L.cells.length);
+    for (const d of deps) snapScratch[posInLine(lid, d)] = valOf(d);
+    return snapScratch;
+  };
+  const refineCache = new Map();
+  const snapKey = (L, lid, deps, valOf) => {
+    const s = snapFromDeps(L, lid, deps, valOf);
+    let key = lid + '|';
+    for (let i = 0; i < L.cells.length; i++) key += s[i];
+    return key;
+  };
+  const refineLineReason = (lid, deps, pos, val, valOf) => {
+    if (deps.length <= 8) return deps;
+    const L = ctx.lines[lid];
+    const key = snapKey(L, lid, deps, valOf) + '|' + pos;
+    const hit = refineCache.get(key);
+    if (hit) return hit.map((p) => L.cells[p]);
+    let cur = deps.slice();
+    for (const x of deps) {
+      const trial = cur.filter((d) => d !== x);
+      if (lineForcedVal(L, snapFromDeps(L, lid, trial, valOf), pos) === val) cur = trial;
+    }
+    if (refineCache.size < 30000) refineCache.set(key, cur.map((d) => posInLine(lid, d)));
+    return cur;
+  };
+  const refineConflictDeps = (lid, deps, valOf) => {
+    if (deps.length <= 8) return deps;
+    const L = ctx.lines[lid];
+    const key = snapKey(L, lid, deps, valOf) + '|C';
+    const hit = refineCache.get(key);
+    if (hit) return hit.map((p) => L.cells[p]);
+    let cur = deps.slice();
+    for (const x of deps) {
+      const trial = cur.filter((d) => d !== x);
+      if (lineForcedVal(L, snapFromDeps(L, lid, trial, valOf), 0) === -1) cur = trial;
+    }
+    if (refineCache.size < 30000) refineCache.set(key, cur.map((d) => posInLine(lid, d)));
+    return cur;
+  };
+  const supportMemo = new Map();
+  const supportMain = (idx) => {
+    if (bg[idx] !== 0) return new Set([idx]);
+    const hit = supportMemo.get(idx);
+    if (hit) return hit;
+    const out = new Set();
+    supportMemo.set(idx, out);
+    const r = ctx.reasonOf.get(idx);
+    if (!r) return out;
+    if (r.lid >= 0) {
+      const refined = refineLineReason(r.lid, r.deps, posInLine(r.lid, idx), ctx.grid[idx], (d) => ctx.grid[d]);
+      for (const d of refined) for (const x of supportMain(d)) out.add(x);
+    } else if (r.lid === -2) {
+      for (const x of supportBranch(r.fR, r.fM, idx, r.c)) out.add(x);
+      for (const x of supportBranch(r.eR, r.eM, idx, r.c)) out.add(x);
+    } else if (r.lid === -3) {
+      if (r.fD) for (const x of supportConflictBranch(r.fD, r.fR, r.fM, r.c)) out.add(x);
+      if (r.eD) for (const x of supportConflictBranch(r.eD, r.eR, r.eM, r.c)) out.add(x);
+    }
+    return out;
+  };
+  const supportBranch = (br, bm, idx, c) => {
+    const out = new Set();
+    if (idx === c) return out;
+    if (bg[idx] !== 0) { out.add(idx); return out; }
+    const r = br.get(idx);
+    if (!r) return supportMain(idx);
+    const valOf = (d) => bm.get(d) ?? ctx.grid[d];
+    const refined = refineLineReason(r.lid, r.deps, posInLine(r.lid, idx), bm.get(idx), valOf);
+    for (const d of refined) {
+      if (d === c) continue;
+      if (bg[d] !== 0) out.add(d);
+      else if (br.has(d)) for (const x of supportBranch(br, bm, d, c)) out.add(x);
+      else for (const x of supportMain(d)) out.add(x);
+    }
+    return out;
+  };
+  const supportConflictBranch = (cd, br, bm, c) => {
+    const out = new Set();
+    const valOf = (d) => bm.get(d) ?? ctx.grid[d];
+    const refined = refineConflictDeps(cd.lid, cd.deps, valOf);
+    for (const d of refined) {
+      if (d === c) continue;
+      if (bg[d] !== 0) out.add(d);
+      else if (br.has(d)) for (const x of supportBranch(br, bm, d, c)) out.add(x);
+      else for (const x of supportMain(d)) out.add(x);
+    }
+    return out;
+  };
+  const supportConflictMain = (cd) => {
+    const out = new Set();
+    const refined = refineConflictDeps(cd.lid, cd.deps, (d) => ctx.grid[d]);
+    for (const d of refined) for (const x of supportMain(d)) out.add(x);
+    return out;
+  };
+  const coreFromInfo = () => {
+    const info = ctx.lastConflictInfo;
+    if (!info) return new Set();
+    supportMemo.clear();
+    const core = new Set();
+    if (info.fD) {
+      const part = info.fR ? supportConflictBranch(info.fD, info.fR, info.fM, info.cell) : supportConflictMain(info.fD);
+      for (const x of part) core.add(x);
+    }
+    if (info.eD) {
+      const part = info.eR ? supportConflictBranch(info.eD, info.eR, info.eM, info.cell) : supportConflictMain(info.eD);
+      for (const x of part) core.add(x);
+    }
+    return core;
+  };
+  const sweepSuspects = (maxProbes) => {
+    const suspects = new Set();
+    let probes = maxProbes;
+    for (let idx = 0; idx < ctx.grid.length && probes > 0; idx++) {
+      if (ctx.grid[idx] !== 0) continue;
+      probes--;
+      nodeBudget.n -= 12;
+      for (const val of [1, 2]) {
+        const mark = ctx.trail.length;
+        setCell(ctx, idx, val);
+        if (!propagate(ctx) && ctx.lastConflict) {
+          supportMemo.clear();
+          for (const j of supportConflictMain(ctx.lastConflict)) suspects.add(j);
+        }
+        undo(ctx, mark);
+      }
+    }
+    return suspects;
+  };
+  let restartSeed = 1000;
+  for (let iter = 0; iter < 20; iter++) {
+    if (nodeBudget.n <= 0) break;
+    ctx.trace = true;
+    const propOk = rebuild();
+    if (!propOk) {
+      supportMemo.clear();
+      const core = ctx.lastConflict ? supportConflictMain(ctx.lastConflict) : new Set();
+      const added = growByCore(core) + growByCore(sweepSuspects(400));
+      if (added === 0) break;
+      continue;
+    }
+    if (ctx.unknowns === 0) {
+      if (validate(ctx)) { ctx.trace = false; return 1; }
+      break;
+    }
+    ctx.trace = false;
+    {
+      const rs = { n: Math.min(nodeBudget.n, 12000) };
+      const rsInit = rs.n;
+      const rres = searchRows(ctx, rs, region);
+      nodeBudget.n -= rsInit - rs.n;
+      if (rres === 1) return 1;
+      if (rres === 0) {
+        ctx.trace = true;
+        rebuild();
+        const pf0 = probeFixpoint(ctx, { n: 700 });
+        nodeBudget.n -= 600;
+        let added0 = 0;
+        if (!pf0.ok) added0 += growByCore(coreFromInfo());
+        added0 += growByCore(sweepSuspects(600));
+        if (added0 === 0) dilate(2);
+        continue;
+      }
+    }
+    let res = -1;
+    let sawZero = false;
+    for (let r = 0; r < 2; r++) {
+      rebuild();
+      const slice = { n: Math.min(1500, Math.floor(nodeBudget.n / 8)) };
+      const sliceInit = slice.n;
+      res = searchProbe(ctx, slice, 80, region, r === 0 ? 0 : restartSeed + r);
+      nodeBudget.n -= (sliceInit - slice.n) * 8;
+      if (res === 1) return 1;
+      if (res === 0) { sawZero = true; break; }
+      if (nodeBudget.n <= 0) break;
+    }
+    restartSeed += 100;
+    ctx.trace = true;
+    rebuild();
+    const pf = probeFixpoint(ctx, { n: 700 });
+    nodeBudget.n -= 600;
+    let added = 0;
+    if (!pf.ok) added += growByCore(coreFromInfo());
+    added += growByCore(sweepSuspects(600));
+    if (added === 0) dilate(2);
+  }
+  ctx.trace = false;
+  undo(ctx, cleanMark);
+  return 0;
+}
+function parseClue(line) {
   const parts = line.trim().split(/\s+/).filter((p) => p.length > 0).map(Number);
   if (parts.length === 1 && parts[0] === 0) return [];
   return parts.filter((p) => p > 0);
 }
-
-function solve(W: number, H: number, rowClues: number[][], colClues: number[][], budget: { n: number } = { n: 100000000 }): Int8Array {
+function solve(W, H, rowClues, colClues, budget = { n: 100000000 }) {
   const grid = new Int8Array(W * H);
-  const lines: Line[] = [];
+  const lines = [];
   const rowOf = new Int32Array(W * H);
   const colOf = new Int32Array(W * H);
   const rowPos = new Int32Array(W * H);
   const colPos = new Int32Array(W * H);
   for (let r = 0; r < H; r++) {
-    const cells: number[] = [];
+    const cells = [];
     for (let c = 0; c < W; c++) {
       const idx = r * W + c;
       cells.push(idx);
@@ -1444,11 +1634,11 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
     lines.push(buildLine(cells, rowClues[r]));
   }
   for (let c = 0; c < W; c++) {
-    const cells: number[] = [];
+    const cells = [];
     for (let r = 0; r < H; r++) cells.push(r * W + c);
     lines.push(buildLine(cells, colClues[c]));
   }
-  const ctx: Ctx = {
+  const ctx = {
     W, H, grid, lines, rowOf, colOf, rowPos, colPos,
     unknowns: W * H,
     lastConflict: -1,
@@ -1458,20 +1648,16 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
     queue: [], inq: new Uint8Array(lines.length), trail: [],
     rMsg: new Float64Array(W * H), cMsg: new Float64Array(W * H),
     belief: new Float64Array(W * H), jitter: new Float64Array(W * H),
+    trace: false, reasonOf: new Map(), lastConflict: null, lastConflictInfo: null,
   };
   for (let lid = 0; lid < lines.length; lid++) enqueue(ctx, lid);
   const cells = W * H;
-  const t0 = STAT ? Date.now() : 0;
   let solved = false;
   if (propagate(ctx)) {
-    if (STAT) console.error(`[stat] ${W}x${H} propagate unknowns=${ctx.unknowns} t=${Date.now() - t0}ms`);
     if (ctx.unknowns === 0) {
       solved = validate(ctx);
     } else {
       const cleanMark = ctx.trail.length;
-      // Belief propagation with descending confidence thresholds. BP runs
-      // in a few outer refreshes; inside each, thresholds descend using
-      // the same beliefs (propagation keeps the grid consistent).
       const thetas = [10, 7, 5, 3.5, 2.5, 1.8, 1.3, 0.9, 0.6, 0.35];
       for (let outer = 0; outer < (cells > 2500 ? 2 : 3) && ctx.unknowns > 0; outer++) {
         bpRounds(ctx, 60, 0.7, 0, 1e-4);
@@ -1480,7 +1666,6 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
           if (ctx.unknowns === 0) break;
           if (!fixConfident(ctx, theta)) break;
         }
-        if (STAT) console.error(`[stat] outer=${outer} unknowns=${ctx.unknowns} t=${Date.now() - t0}ms`);
       }
       if (ctx.unknowns === 0) solved = validate(ctx);
       let needGuided = false;
@@ -1490,9 +1675,7 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
         const probeInit = probeBudget.n;
         const probeOk = probeAll(ctx, probeBudget);
         budget.n -= probeInit - probeBudget.n;
-        if (STAT) console.error(`[stat] probe ok=${probeOk} unknowns=${ctx.unknowns} left=${probeBudget.n} t=${Date.now() - t0}ms`);
         if (!probeOk) {
-          // Confident fixes were globally wrong; restart guided.
           needGuided = true;
         } else if (ctx.unknowns === 0) {
           solved = validate(ctx);
@@ -1501,7 +1684,6 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
           const nodeInit = nodeBudget.n;
           const res = search(ctx, nodeBudget, false);
           budget.n -= nodeInit - nodeBudget.n;
-          if (STAT) console.error(`[stat] search res=${res} left=${nodeBudget.n} unknowns=${ctx.unknowns} t=${Date.now() - t0}ms`);
           if (res === 1) solved = true;
           else {
             undo(ctx, probeMark);
@@ -1510,13 +1692,11 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
         }
       }
       if (!solved && needGuided) {
-        // Portfolio ladder from the clean propagated state. Work is
-        // budgeted in rough node units shared across the whole set.
-        const bpCost = Math.max(1, Math.round(ctx.lines.length / 20));
-        const spendBP = (rounds: number): void => {
+        const bpCost = 2;
+        const spendBP = (rounds) => {
           budget.n -= rounds * bpCost;
         };
-        // B: guided DFS on fresh beliefs.
+        let c1MinU = 99999;
         undo(ctx, cleanMark);
         ctx.rMsg.fill(0);
         ctx.cMsg.fill(0);
@@ -1527,42 +1707,45 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
           const gb = { n: gbInit };
           const res = search(ctx, gb, true);
           budget.n -= gbInit - gb.n;
-          if (STAT) console.error(`[stat] B guided res=${res} workLeft=${budget.n} t=${Date.now() - t0}ms`);
           if (res === 1) solved = true;
         }
-        // C: probing-verified decimation + checkpoint probing DFS
-        // (decimateSolve), then guided tail from its final state.
         if (!solved && budget.n > 2500) {
           undo(ctx, cleanMark);
-          const spB = { n: 7000 };
-          const workCap = Math.min(budget.n, 20000);
-          const resC = decimateSolve(ctx, spB, workCap);
-          budget.n -= Math.min(workCap, (7000 - spB.n) * 5 + 20000);
-          if (STAT) console.error(`[stat] C decimateSolve res=${resC} unknowns=${ctx.unknowns} workLeft=${budget.n} t=${Date.now() - t0}ms`);
+          const spB = { n: 20000 };
+          const wb = { n: Math.min(budget.n, 42000) };
+          const wbInit = wb.n;
+          const resC = decimateSolve(ctx, spB, wb);
+          budget.n -= wbInit - wb.n;
+          c1MinU = wb.minU ?? 99999;
           if (resC === 1) solved = true;
         }
-        if (!solved && budget.n > 0 && ctx.unknowns <= 900) {
+        if (!solved && budget.n > 2500) {
+          undo(ctx, cleanMark);
+          const spInit = Math.min(budget.n, c1MinU > 700 ? 8000 : 36000);
+          const spB = { n: spInit };
+          const resC = repairSolve(ctx, cleanMark, spB);
+          budget.n -= spInit - spB.n;
+          if (resC === 1) solved = true;
+        }
+        if (!solved && budget.n > 3000 && ctx.unknowns <= 900) {
           bpRounds(ctx, 30, 0.7, 0, 1e-4);
           budget.n -= 30 * Math.max(1, Math.round(ctx.lines.length / 20));
           const gb5 = { n: 4000 };
           const res5 = search(ctx, gb5, true);
           budget.n -= 4000 - gb5.n;
-          if (STAT) console.error(`[stat] C guided-tail res=${res5} unknowns=${ctx.unknowns} workLeft=${budget.n} t=${Date.now() - t0}ms`);
           if (res5 === 1) solved = true;
         }
-        // B2: guided DFS from clean state (warm decimation messages).
-        if (!solved && budget.n > 2000) {
+        if (!solved && budget.n > 3000) {
           undo(ctx, cleanMark);
           bpRounds(ctx, 30, 0.7, 0, 1e-4);
           budget.n -= 30 * Math.max(1, Math.round(ctx.lines.length / 20));
           const cleanSnap = new Int8Array(ctx.grid);
           let res4 = -1;
-          for (const slice of [3000, 4000]) {
-            if (slice === 4000) rebuildFromGrid(ctx, cleanSnap);
+          for (const slice of [3000, 6000]) {
+            if (slice === 6000) rebuildFromGrid(ctx, cleanSnap);
             const gb4 = { n: slice };
             res4 = search(ctx, gb4, true);
             budget.n -= slice - gb4.n;
-            if (STAT) console.error(`[stat] B2 guided-clean slice=${slice} res=${res4} unknowns=${ctx.unknowns} workLeft=${budget.n} t=${Date.now() - t0}ms`);
             if (res4 !== -1) break;
           }
           if (res4 === 1) solved = true;
@@ -1578,26 +1761,22 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
   }
   return grid;
 }
-
-function main(): void {
-  let ids: string[] = [];
+function main() {
+  let ids = [];
   try {
     ids = readdirSync(IN).sort();
   } catch {
     return;
   }
-  // Global work budget (rough node units) shared across instances.
-  const TOTAL_WORK = 58000;
+  const TOTAL_WORK = 88000;
   let globalLeft = TOTAL_WORK;
-  const cellsOf = new Map<string, number>();
-  let totalCells = 0;
+  const cellsOf = new Map();
   let remainingCells = 0;
   for (const id of ids) {
     try {
       const first = readFileSync(join(IN, id, 'puzzle.txt'), 'utf8').split('\n')[0].trim().split(/\s+/).map(Number);
       const c = first[0] * first[1];
       cellsOf.set(id, c);
-      totalCells += c;
       remainingCells += c;
     } catch {
       cellsOf.set(id, 0);
@@ -1606,30 +1785,29 @@ function main(): void {
   for (const id of ids) {
     let W = 0;
     let H = 0;
-    let grid: Int8Array | null = null;
+    let grid = null;
     try {
       const text = readFileSync(join(IN, id, 'puzzle.txt'), 'utf8');
       const lines = text.split('\n');
       const dims = lines[0].trim().split(/\s+/).map(Number);
       W = dims[0];
       H = dims[1];
-      const rowClues: number[][] = [];
-      const colClues: number[][] = [];
+      const rowClues = [];
+      const colClues = [];
       for (let r = 0; r < H; r++) rowClues.push(parseClue(lines[1 + r] ?? '0'));
       for (let c = 0; c < W; c++) colClues.push(parseClue(lines[1 + H + c] ?? '0'));
       const cellsI = cellsOf.get(id) ?? W * H;
       const fair = remainingCells > 0 ? Math.floor((globalLeft * cellsI) / remainingCells) : globalLeft;
-      const instBudget = { n: Math.floor(Math.max(2000, Math.min(globalLeft, 30000, fair * 2.2 + 2000))) };
+      const instBudget = { n: Math.floor(Math.max(2000, Math.min(globalLeft, 42000, fair * 2.4 + 3000))) };
       remainingCells -= cellsI;
       const budgetStart = instBudget.n;
       grid = solve(W, H, rowClues, colClues, instBudget);
-      globalLeft -= Math.max(0, budgetStart - instBudget.n);
-      if (STAT) console.error(`[stat] instance ${id} work used=${budgetStart - instBudget.n} globalLeft=${globalLeft}`);
+      globalLeft -= Math.min(budgetStart, Math.max(0, budgetStart - instBudget.n));
     } catch {
       grid = null;
     }
     if (W <= 0 || H <= 0) continue;
-    const rows: string[] = [];
+    const rows = [];
     for (let r = 0; r < H; r++) {
       let row = '';
       for (let c = 0; c < W; c++) {
@@ -1641,9 +1819,7 @@ function main(): void {
       mkdirSync(join(OUT, id), { recursive: true });
       writeFileSync(join(OUT, id, 'solution.txt'), rows.join('\n') + '\n');
     } catch {
-      // keep going
     }
   }
 }
-
 main();
