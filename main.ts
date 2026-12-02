@@ -714,9 +714,9 @@ function search(ctx: Ctx, budget: { n: number }, guided: boolean): number {
           for (let idx = 0; idx < ctx.grid.length; idx++) {
             if (ctx.grid[idx] === 0) region.add(idx);
           }
-          const tb = { n: 1200 };
+          const tb = { n: 500 };
           const tres = searchRows(ctx, tb, region);
-          budget.n -= (1200 - tb.n) * 5;
+          budget.n -= (500 - tb.n) * 5;
           if (tres === 1) return 1;
           if (tres === 0) {
             const L = ctx.lines[ctx.lastConflictLine];
@@ -1535,7 +1535,7 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
         if (!solved && budget.n > 2500) {
           undo(ctx, cleanMark);
           const spB = { n: 7000 };
-          const workCap = Math.min(budget.n, 24000);
+          const workCap = Math.min(budget.n, 20000);
           const resC = decimateSolve(ctx, spB, workCap);
           budget.n -= Math.min(workCap, (7000 - spB.n) * 5 + 20000);
           if (STAT) console.error(`[stat] C decimateSolve res=${resC} unknowns=${ctx.unknowns} workLeft=${budget.n} t=${Date.now() - t0}ms`);
@@ -1557,8 +1557,8 @@ function solve(W: number, H: number, rowClues: number[][], colClues: number[][],
           budget.n -= 30 * Math.max(1, Math.round(ctx.lines.length / 20));
           const cleanSnap = new Int8Array(ctx.grid);
           let res4 = -1;
-          for (const slice of [4000, 6000]) {
-            if (slice === 6000) rebuildFromGrid(ctx, cleanSnap);
+          for (const slice of [3000, 4000]) {
+            if (slice === 4000) rebuildFromGrid(ctx, cleanSnap);
             const gb4 = { n: slice };
             res4 = search(ctx, gb4, true);
             budget.n -= slice - gb4.n;
@@ -1587,7 +1587,7 @@ function main(): void {
     return;
   }
   // Global work budget (rough node units) shared across instances.
-  const TOTAL_WORK = 52000;
+  const TOTAL_WORK = 58000;
   let globalLeft = TOTAL_WORK;
   const cellsOf = new Map<string, number>();
   let totalCells = 0;
@@ -1619,7 +1619,7 @@ function main(): void {
       for (let c = 0; c < W; c++) colClues.push(parseClue(lines[1 + H + c] ?? '0'));
       const cellsI = cellsOf.get(id) ?? W * H;
       const fair = remainingCells > 0 ? Math.floor((globalLeft * cellsI) / remainingCells) : globalLeft;
-      const instBudget = { n: Math.floor(Math.max(2000, Math.min(globalLeft, fair * 2.2 + 2000))) };
+      const instBudget = { n: Math.floor(Math.max(2000, Math.min(globalLeft, 30000, fair * 2.2 + 2000))) };
       remainingCells -= cellsI;
       const budgetStart = instBudget.n;
       grid = solve(W, H, rowClues, colClues, instBudget);
