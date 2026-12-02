@@ -4,37 +4,45 @@
 
 # Nonogram solver
 
-A deterministic nonogram (paint-by-numbers) solver in a single `main.ts`
-(Node 22, no dependencies). One run answers every instance in the input
-directory: it reads `<id>/puzzle.txt` and writes `<id>/solution.txt`.
+A deterministic nonogram solver written for the make.fun
+`nonogram-solver-01-run-20261202` competition. It reads the ten puzzle
+instances from the input directory and writes a solution grid for each.
 
 ## Algorithm
 
-- **Exact line solving.** Each row/column clue is compiled to a small
-  automaton (block index × run length). A forward/backward DP over the
-  automaton counts completions, which yields per-cell fill/empty counts:
-  a cell with a zero count on one side is forced, and a line with zero
-  completions is a contradiction.
-- **Propagation.** Forced cells are applied through a work queue that
-  re-solves only lines touched by a change, to a fixed point. Changes go
-  on a trail so speculative work can be undone exactly.
-- **Probing.** Unknown cells (most constrained first) are tried filled
-  and empty with propagation. A contradiction fixes the opposite value;
-  cells forced identically in both branches are fixed as well.
-- **Search.** Depth-first search with propagation at every node branches
-  on the line with the fewest completions and its most balanced cell,
-  trying the value with the higher DP marginal count first.
-- **Budgets by work, not by clock.** Probe and node budgets scale with
-  puzzle size and every tie-break is fixed, so repeated runs produce
-  byte-identical output. If a budget ever runs out, remaining unknowns
-  are filled by marginal majority so every instance still gets a
-  well-formed grid.
+The solver is a portfolio of exact and belief-guided methods, run in a
+fixed order under a shared work budget (budgeted by node/probe counts,
+never by clock, so runs are byte-identical):
+
+1. **Exact line solving.** Each row/column clue is compiled to a
+   placement DP over ready states (O(n·k)); forward/backward
+   reachability yields the cells forced filled/empty over all
+   placements consistent with the current grid, plus contradiction
+   detection. A queue propagates only lines touched by changes.
+2. **Belief propagation.** Weighted line DPs compute per-line fill
+   marginals; damped BP over the row/column factor graph produces a
+   belief (log-odds) per cell. Confident cells are fixed in descending
+   confidence stages, with per-cell contradiction flips.
+3. **Probing and DFS.** Singleton-consistency probing (try a cell both
+   ways with propagation; contradiction fixes the opposite, agreement
+   fixes shared cells) runs to a fixpoint, then depth-first search with
+   propagation at every node, conflict-directed backjumping, and a
+   placement-DFS endgame when few unknowns remain.
+4. **Probing-verified decimation.** BP-guided decimation fixes batches
+   of the most confident cells, verifying candidates by probing;
+   checkpoints along the decimation path seed probing-DFS restarts
+   (with seeded BP-message jitter between attempts) when the final
+   state proves inconsistent.
+
+Every solved grid is validated against all clues before writing, and a
+well-formed grid is always written for every instance.
 
 ## Run locally
 
 ```sh
-mkdir -p out
-MAKEFUN_INPUT_DIR=path/to/input MAKEFUN_OUTPUT_DIR=out node main.ts
+node main.ts
 ```
 
-Input/output directories default to `/input` and `/output`.
+Reads `/input/<id>/puzzle.txt`, writes `/output/<id>/solution.txt`
+(overridable via `MAKEFUN_INPUT_DIR` / `MAKEFUN_OUTPUT_DIR`). Requires
+Node 22; no dependencies.
